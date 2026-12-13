@@ -1,5 +1,5 @@
 /*
- * Brave Fencer Musashi: right-stick camera.
+ * Brave Fencer Musashi: right-stick camera with L2/R2 zoom.
  *
  * Backs the default-off package "brave-fencer-musashi.enhancement.camera".
  * With the package off nothing here runs and the camera is the original one.
@@ -11,16 +11,18 @@
  * (index + 1) * 0x200. Areas without it ignore L2/R2 or use them to toggle the
  * zoom. This plugin wraps exactly that function, so it runs only where and
  * when the game itself would honour L2/R2: the condition is the game's own.
- * Everywhere else the stick keeps its normal function.
+ * Everywhere else the stick and L2/R2 keep their normal function.
  *
  * The function sits at one of nine addresses, by overlay (all area overlays
  * load at one slot, 0x80128158). Each wrap is guarded by the function's first
  * four words, which no other code binary holds at these addresses, and checks
- * five more words of the function before it acts.
+ * seven more words of the function before it acts.
  *
  * Camera record (0x80126948 for the field camera; the wrap uses a0):
+ *   +0x14 distance target (+0x10 eases toward it by 1/4 per frame),
  *   +0x18 pitch, +0x1A yaw, +0x20 pitch target, +0x22 yaw target
- *   (12-bit angles, 0x1000 = 360 degrees). The area's follow function,
+ *   (12-bit angles, 0x1000 = 360 degrees), +0x2A/+0x30 reference (look-at)
+ *   offset Y and its target (negative is up). The area's follow function,
  *   which runs right after the step, turns +0x1A toward +0x22, eases the rest,
  *   then builds the view from them.
  *
@@ -37,20 +39,49 @@
  * the horizon. At 82 degrees view and look-at point stay 167 units apart at
  * the town distance, so camera-relative movement keeps its heading.
  *
- * The direction index follows the stick's yaw (the nearest of the eight), so
- * L2/R2 still step from wherever the camera points; a step hands the yaw
- * back to the game. A game write to the yaw (an area set-up, a scene) hands
- * it back too.
+ * L2/R2: zoom. L2 moves the camera in, R2 out, while held (exponential: about
+ * 1.3 s from far to near, with the same short ramp as the stick, so a tap is
+ * a small step); the distance holds on release. The plugin reads L2/R2 from
+ * the player's own pad words, the ones the game's step reads. It registers
+ * no pad transform: at this framework pin a transform, even one that passes
+ * the pad through, makes the runtime present a plain digital pad in place of
+ * the DualShock in digital mode, which stops the game's controller set-up
+ * exchange. Analog trigger values have no other source, so the zoom speed
+ * does not follow the trigger. Range: from the near limit to 1.5 times the
+ * town distance.
+ *   Near limit 280: the game drops a model's polygons that come too close to
+ *   the camera; at 20 degrees Musashi is whole at 270 and loses his body at
+ *   240 (vanilla build, record written). Closer than the town distance the
+ *   look-at rises, up to 60 units at the near limit (60 * u^2, u the share of
+ *   the way from town distance to near limit), so a close camera frames him
+ *   over the shoulder rather than at his feet.
+ *   Far limit 1.5x (1800 in the village) draws cleanly from 30 degrees up; at
+ *   20 degrees that far out the camera leaves the square and the part-list
+ *   renderer's per-object draw distance leaves black beyond it.
  *
- * Persistence. The pitch is kept while the record holds what the plugin last
- * wrote, also across a pause (a gap only restarts the motion). When the
- * record differs (an area set-up or a scene wrote the camera, or a savestate
- * load), the plugin starts again from the record.
+ * The game's own L2/R2 camera step is suppressed in these places while the
+ * package is on: the wrap clears L2/R2 in the player's held and pressed pad
+ * words (0x80126B58 +0xAA/+0xAC) for the duration of the step and puts them
+ * back after, so every other reader of the pad sees them unchanged (a scan of
+ * the ten town overlays and the resident blob found no other L2/R2 reader).
  *
- * Input is local only, and the plugin's own state is host-side. In the guest
- * it writes the camera record. With no local input (no device; netplay and
- * rollback, where the framework gives centred sticks) the wrap runs the
- * game's step untouched.
+ * Persistence. The camera record in guest memory is the truth; what the
+ * plugin keeps on the host is only a finer copy of what it last wrote there.
+ * Pitch, distance and look-at are kept while the record holds what the
+ * plugin last wrote, also across a pause (a gap only restarts the motion).
+ * When the record differs (an area set-up or a scene wrote the camera), and
+ * after every savestate load (the host copy is dropped then), the plugin
+ * starts again from the record: if the record's look-at matches what the
+ * zoom formula would give for its distance against the town values of the
+ * overlay (0x4B0 and 0; SC04_015 0x3B6 and -0x50, its own step address), it
+ * is a zoom of the plugin's and is kept; otherwise the record is the game's
+ * own camera and becomes the base.
+ *
+ * The right stick is local input, and the plugin's own state is host-side.
+ * In the guest it writes the camera record, and the two pad words for the
+ * length of the step. With no local input (no device; netplay and rollback,
+ * where the framework gives centred sticks) the wrap runs the game's step
+ * untouched, L2/R2 included.
  */
 #include "mod_plugins.h"
 #include "cpu_state.h"
@@ -61,15 +92,33 @@
 #include <stdio.h>
 #include <string.h>
 
+#define CAM_DISTANCE_TARGET 0x14u
 #define CAM_PITCH 0x18u
 #define CAM_YAW 0x1Au
 #define CAM_PITCH_TARGET 0x20u
 #define CAM_YAW_TARGET 0x22u
+#define CAM_REF_Y 0x2Au
+#define CAM_REF_Y_TARGET 0x30u
+
+#define PLAYER_PAD_HELD 0x80126C02u    /* player actor 0x80126B58 + 0xAA */
+#define PLAYER_PAD_PRESSED 0x80126C04u /* player actor 0x80126B58 + 0xAC */
+#define PAD_L2 0x0001u
+#define PAD_R2 0x0002u
 
 #define ANGLE_ONE 4096.0
 #define STEP_YAW 0x200 /* one direction step: 45 degrees */
 #define PITCH_MIN 0xE4
 #define PITCH_MAX 0x3A0
+
+#define NEAR_MIN 280.0  /* below this the near plane cuts Musashi */
+#define FAR_FACTOR 1.5  /* times the town distance */
+#define LIFT_MAX 60.0   /* look-at raised this much at the near limit */
+#define ZOOM_SPEED 1.4  /* ln(distance) per second while L2 or R2 is held */
+#define TOWN_DISTANCE 0x4B0
+#define SC04_015_STEP 0x8017DBECu
+#define SC04_015_DISTANCE 0x3B6
+#define SC04_015_REF (-0x50)
+#define NONE INT32_MIN
 
 #define DEAD_ZONE 0.15
 #define CURVE 1.5
@@ -92,6 +141,8 @@ static const uint32_t k_guard[4] = {
 static const struct {
     uint32_t offset, word;
 } k_body[] = {
+    {0x18u, 0x3C108012u},  /* lui s0,0x8012 (player actor, high) */
+    {0x1Cu, 0x26106B58u},  /* addiu s0,s0,0x6b58 (player actor, low) */
     {0x34u, 0x0C0521FDu},  /* jal 0x801487F4 (pad held) */
     {0x40u, 0x0C052200u},  /* jal 0x80148800 (pad pressed) */
     {0x48u, 0x2403005Bu},  /* li v1,0x5b (turn speed) */
@@ -110,6 +161,12 @@ typedef struct {
     double pitch_rate;
     double pitch;       /* stick pitch (fractional) */
     int pitch_written;  /* last pitch target written, -1 = none */
+    double zoom_rate;   /* ln(distance) per second, ramped */
+    double dist;        /* zoom distance (fractional) */
+    double dist_base;   /* the town distance */
+    int ref_base;       /* the town look-at offset Y */
+    int32_t dist_written; /* last distance target written, NONE = none */
+    int32_t ref_written;  /* last look-at offset written, NONE = none */
 } BfmCamState;
 
 static BfmCamState s_cam;
@@ -121,6 +178,8 @@ static void bfm_camera_vblank(void) { s_vblanks++; }
 static void bfm_camera_reset(void) {
     memset(&s_cam, 0, sizeof s_cam);
     s_cam.pitch_written = -1;
+    s_cam.dist_written = NONE;
+    s_cam.ref_written = NONE;
 }
 
 /* After a gap (a pause, a menu) only the motion starts again; what the
@@ -129,6 +188,7 @@ static void bfm_camera_restart_motion(void) {
     s_cam.engaged = 0;
     s_cam.yaw_rate = 0.0;
     s_cam.pitch_rate = 0.0;
+    s_cam.zoom_rate = 0.0;
 }
 
 static int bfm_camera_body_ok(uint32_t site) {
@@ -219,6 +279,81 @@ static void bfm_camera_pitch(uint32_t cam, double y, double dt) {
     psx_mod_counter_add("bfm.camera.pitch", 1);
 }
 
+static double bfm_camera_near(double base) { return base < NEAR_MIN ? base : NEAR_MIN; }
+
+/* Look-at lift for a distance: 0 at and beyond the town distance, LIFT_MAX
+ * at the near limit, growing with the square of the way in. */
+static int bfm_camera_lift(double dist, double base) {
+    const double near = bfm_camera_near(base);
+    if (base <= near || dist >= base) return 0;
+    double u = (base - dist) / (base - near);
+    if (u > 1.0) u = 1.0;
+    return (int)lround(LIFT_MAX * u * u);
+}
+
+/* Start again from the record (header comment, "Persistence"). */
+static void bfm_camera_rebase_zoom(uint32_t site, int32_t dist, int ref) {
+    BfmCamState* s = &s_cam;
+    const double town = site == SC04_015_STEP ? SC04_015_DISTANCE : TOWN_DISTANCE;
+    const int town_ref = site == SC04_015_STEP ? SC04_015_REF : 0;
+    const double d = (double)dist;
+    if (d >= bfm_camera_near(town) && d <= FAR_FACTOR * town &&
+        ref == town_ref - bfm_camera_lift(d, town)) {
+        s->dist_base = town;
+        s->ref_base = town_ref;
+    } else {
+        s->dist_base = d;
+        s->ref_base = ref;
+    }
+    s->dist = d;
+    s->dist_written = NONE;
+    s->ref_written = NONE;
+}
+
+/* Zoom: z is -1 (in, L2), 0 or 1 (out, R2). */
+static void bfm_camera_zoom(uint32_t cam, uint32_t site, double z, double dt) {
+    BfmCamState* s = &s_cam;
+    const int32_t dist = (int32_t)psx_mod_read_word(cam + CAM_DISTANCE_TARGET);
+    const int ref = (int16_t)psx_mod_read_half(cam + CAM_REF_Y_TARGET);
+    if (dist != s->dist_written || ref != s->ref_written)
+        bfm_camera_rebase_zoom(site, dist, ref);
+    s->zoom_rate = bfm_camera_ramp(s->zoom_rate, z * ZOOM_SPEED, dt);
+    if (fabs(s->zoom_rate) < 1.0e-3 && z == 0.0) s->zoom_rate = 0.0;
+    if (s->zoom_rate == 0.0 || s->dist_base <= 0.0) return;
+    const double near = bfm_camera_near(s->dist_base);
+    const double far = FAR_FACTOR * s->dist_base;
+    double d = s->dist * exp(s->zoom_rate * dt);
+    if (d < near) d = near;
+    if (d > far) d = far;
+    s->dist = d;
+    const int32_t di = (int32_t)lround(d);
+    const int r = s->ref_base - bfm_camera_lift((double)di, s->dist_base);
+    psx_mod_write_word(cam + CAM_DISTANCE_TARGET, (uint32_t)di);
+    psx_mod_write_half(cam + CAM_REF_Y_TARGET, (uint16_t)r);
+    psx_mod_write_half(cam + CAM_REF_Y, (uint16_t)r);
+    s->dist_written = di;
+    s->ref_written = r;
+    psx_mod_counter_add("bfm.camera.zoom", 1);
+}
+
+/* The step itself, with L2/R2 hidden from it (header comment). */
+static void bfm_camera_run_step_without_l2r2(CPUState* cpu, uint16_t* held_out) {
+    const uint16_t held = psx_mod_read_half(PLAYER_PAD_HELD);
+    const uint16_t pressed = psx_mod_read_half(PLAYER_PAD_PRESSED);
+    *held_out = held;
+    const uint16_t mask = (uint16_t)~(PAD_L2 | PAD_R2);
+    if ((held | pressed) & (PAD_L2 | PAD_R2)) {
+        psx_mod_write_half(PLAYER_PAD_HELD, held & mask);
+        psx_mod_write_half(PLAYER_PAD_PRESSED, pressed & mask);
+        func_override_call_original(cpu);
+        psx_mod_write_half(PLAYER_PAD_HELD, held);
+        psx_mod_write_half(PLAYER_PAD_PRESSED, pressed);
+        psx_mod_counter_add("bfm.camera.l2r2_hidden", 1);
+    } else {
+        func_override_call_original(cpu);
+    }
+}
+
 static int bfm_camera_step(CPUState* cpu, uint32_t site) {
     if (!bfm_camera_body_ok(site)) {
         psx_mod_counter_add("bfm.camera.body_mismatch", 1);
@@ -249,24 +384,21 @@ static int bfm_camera_step(CPUState* cpu, uint32_t site) {
 
     uint8_t sticks[4] = {0x80, 0x80, 0x80, 0x80};
     const int local = psx_mod_read_local_pad_sticks(0, sticks);
-
     if (!local) {
-        /* No local input: the game's own step. */
+        /* No local input: the game's own step, with its L2/R2. */
         bfm_camera_restart_motion();
         func_override_call_original(cpu);
         return 1;
     }
-    const uint8_t dir_before = psx_mod_read_byte(dirp);
-    func_override_call_original(cpu);
-    if (psx_mod_read_byte(dirp) != dir_before) {
-        /* L2/R2 stepped: the game owns the yaw again. */
-        bfm_camera_restart_motion();
-    }
+    uint16_t held = 0;
+    bfm_camera_run_step_without_l2r2(cpu, &held);
 
     double x, y;
     bfm_camera_deflection(sticks[2], sticks[3], &x, &y);
+    const double z = ((held & PAD_R2) ? 1.0 : 0.0) - ((held & PAD_L2) ? 1.0 : 0.0);
     bfm_camera_yaw(cam, dirp, x, dt);
     bfm_camera_pitch(cam, y, dt);
+    bfm_camera_zoom(cam, site, z, dt);
     return 1;
 }
 
@@ -276,7 +408,7 @@ static int bfm_camera_step(CPUState* cpu, uint32_t site) {
  * ov_SC05_017; ov_SC03_001 (Grillin' Village); ov_SC04_020; ov_SC03_125;
  * ov_SC05_018; ov_SC03_002 (village approach). */
 BFM_CAMERA_SITE(bfm_camera_site_0, 0x8017DBC4u)
-BFM_CAMERA_SITE(bfm_camera_site_1, 0x8017DBECu)
+BFM_CAMERA_SITE(bfm_camera_site_1, SC04_015_STEP)
 BFM_CAMERA_SITE(bfm_camera_site_2, 0x8017E26Cu)
 BFM_CAMERA_SITE(bfm_camera_site_3, 0x8017E284u)
 BFM_CAMERA_SITE(bfm_camera_site_4, 0x8017EA58u)
@@ -289,7 +421,7 @@ static const struct {
     uint32_t address;
     PSXModFunctionOverrideFn fn;
 } k_sites[] = {
-    {0x8017DBC4u, bfm_camera_site_0}, {0x8017DBECu, bfm_camera_site_1},
+    {0x8017DBC4u, bfm_camera_site_0}, {SC04_015_STEP, bfm_camera_site_1},
     {0x8017E26Cu, bfm_camera_site_2}, {0x8017E284u, bfm_camera_site_3},
     {0x8017EA58u, bfm_camera_site_4}, {0x8017EA7Cu, bfm_camera_site_5},
     {0x8017EAA4u, bfm_camera_site_6}, {0x801800E0u, bfm_camera_site_7},
@@ -305,7 +437,7 @@ static void bfm_camera_read_options(void) {
 static void bfm_camera_activate(void) {
     bfm_camera_reset();
     bfm_camera_read_options();
-    fprintf(stdout, "brave-fencer-musashi: right-stick camera (invert vertical: %s)\n",
+    fprintf(stdout, "brave-fencer-musashi: right-stick camera, L2/R2 zoom (invert vertical: %s)\n",
             s_invert_y ? "yes" : "no");
 }
 
