@@ -600,6 +600,20 @@ jobs:
           # a long time precisely because nothing checked: the Mods page was
           # empty in every release and the build logs looked fine. Assert the
           # artifact, not the intent.
+          # Some runner images ship no unzip; list and read the zip with Python then.
+          if ! command -v unzip >/dev/null 2>&1; then
+            if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+            unzip() {
+              "${PY}" -c 'import sys, zipfile, fnmatch
+          mode, path, pats = sys.argv[1], sys.argv[2], sys.argv[3:]
+          z = zipfile.ZipFile(path)
+          for n in z.namelist():
+              if mode == "-l":
+                  print(n)
+              elif any(fnmatch.fnmatch(n, p) for p in pats):
+                  sys.stdout.buffer.write(z.read(n))' "$@"
+            }
+          fi
           ZIP=$(ls dist/brave-fencer-musashi-recomp-*-"${{ matrix.artifact }}".zip | head -1)
           echo "checking ${ZIP}"
           MANIFESTS=$(unzip -l "${ZIP}" | grep -Ec 'mods/(bundled|packages)/.*/manifest\.toml' || true)
