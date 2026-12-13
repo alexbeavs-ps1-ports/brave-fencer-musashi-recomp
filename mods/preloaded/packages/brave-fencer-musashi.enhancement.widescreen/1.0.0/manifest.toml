@@ -1,0 +1,47 @@
+format_version = 6
+id = "brave-fencer-musashi.enhancement.widescreen"
+version = "1.0.0"
+name = "Widescreen"
+author = "Brave Fencer Musashi Recompiled"
+description = "Shows more of the world at the sides of a window wider than 4:3, at the same height. Characters, the HUD and movies keep their original proportions; the BIOS logos and movies stay 4:3."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "SLUS-00726"
+
+[[feature]]
+id = "widescreen"
+name = "Widescreen"
+description = "Widens the 3D view instead of stretching the picture. Off keeps the original 4:3 picture."
+group = "Display"
+channel = "experimental"
+default_enabled = false
+
+[[option]]
+feature = "widescreen"
+id = "aspect"
+label = "Aspect ratio"
+description = "16:9 keeps a fixed wide view. Fit to window follows the window as it is resized, from 4:3 upwards."
+group = "Display"
+type = "choice"
+default = "16:9"
+
+[[option.choice]]
+value = "16:9"
+label = "16:9"
+
+[[option.choice]]
+value = "fit"
+label = "Fit to window"
+
+[[plugin]]
+feature = "widescreen"
+id = "bfm.widescreen"
+
+# Second registration slot for the plugin's guarded instruction hooks: where
+# two areas hold different screen-X rejects at one address, the second word
+# registers under this id (one hook per address and id).
+[[plugin]]
+feature = "widescreen"
+id = "bfm.widescreen.alt"
