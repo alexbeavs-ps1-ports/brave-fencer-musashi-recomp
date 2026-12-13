@@ -67,8 +67,10 @@
  *
  * Persistence. The camera record in guest memory is the truth; what the
  * plugin keeps on the host is only a finer copy of what it last wrote there.
- * Pitch, distance and look-at are kept while the record holds what the
+ * Yaw, pitch, distance and look-at are kept while the record holds what the
  * plugin last wrote, also across a pause (a gap only restarts the motion).
+ * After a savestate load a yaw at rest between the game's eight directions
+ * is the stick's and is kept too.
  * When the record differs (an area set-up or a scene wrote the camera), and
  * after every savestate load (the host copy is dropped then), the plugin
  * starts again from the record: if the record's look-at matches what the
@@ -183,12 +185,29 @@ static void bfm_camera_reset(void) {
 }
 
 /* After a gap (a pause, a menu) only the motion starts again; what the
- * plugin wrote stays valid while the record still holds it. */
+ * plugin wrote stays valid while the record still holds it. The stick keeps
+ * the yaw it set: if it let go, the game's step would ease the yaw back to
+ * the nearest 45-degree direction. A yaw the game writes itself still hands
+ * the camera back (bfm_camera_step). */
 static void bfm_camera_restart_motion(void) {
-    s_cam.engaged = 0;
     s_cam.yaw_rate = 0.0;
     s_cam.pitch_rate = 0.0;
     s_cam.zoom_rate = 0.0;
+}
+
+/* After a reset (a savestate load, another camera record) the record is the
+ * truth. A yaw at rest (yaw = yaw target) between the game's own directions
+ * can only be the stick's, because the game's targets are (index + 1) *
+ * 0x200: the stick keeps it, or the game's step would ease it back to that
+ * direction. */
+static void bfm_camera_adopt_yaw(uint32_t cam, uint32_t dirp) {
+    const uint16_t yaw = psx_mod_read_half(cam + CAM_YAW) & 0xFFFu;
+    const uint16_t target = psx_mod_read_half(cam + CAM_YAW_TARGET) & 0xFFFu;
+    const uint16_t game = (uint16_t)(((psx_mod_read_byte(dirp) + 1u) & 7u) * STEP_YAW);
+    if (yaw != target || yaw == game) return;
+    s_cam.engaged = 1;
+    s_cam.yaw = (double)yaw;
+    s_cam.yaw_written = yaw;
 }
 
 static int bfm_camera_body_ok(uint32_t site) {
@@ -369,6 +388,7 @@ static int bfm_camera_step(CPUState* cpu, uint32_t site) {
         bfm_camera_reset();
         s->live = 1;
         s->cam = cam;
+        bfm_camera_adopt_yaw(cam, dirp);
     } else if (gap > RESET_GAP) {
         bfm_camera_restart_motion();
     }
@@ -387,6 +407,7 @@ static int bfm_camera_step(CPUState* cpu, uint32_t site) {
     if (!local) {
         /* No local input: the game's own step, with its L2/R2. */
         bfm_camera_restart_motion();
+        s->engaged = 0;
         func_override_call_original(cpu);
         return 1;
     }
