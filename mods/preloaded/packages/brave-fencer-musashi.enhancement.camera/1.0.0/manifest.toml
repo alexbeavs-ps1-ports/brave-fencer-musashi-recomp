@@ -1,0 +1,32 @@
+format_version = 6
+id = "brave-fencer-musashi.enhancement.camera"
+version = "1.0.0"
+name = "Right-stick camera"
+author = "Brave Fencer Musashi Recompiled"
+description = "Turns and tilts the camera with the right stick, and zooms it with L2 and R2, in the places where the game lets L2 and R2 turn it (the towns). Elsewhere the stick, L2 and R2 keep their normal use."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "SLUS-00726"
+
+[[feature]]
+id = "camera"
+name = "Right-stick camera"
+description = "Right stick left and right turns the camera around Musashi, up and down tilts the view, faster the further it is pushed. L2 zooms in and R2 zooms out while held. Works only where L2 and R2 turn the camera; there L2 and R2 no longer turn it. Off keeps the original controls."
+group = "Controls"
+channel = "experimental"
+default_enabled = false
+
+[[option]]
+feature = "camera"
+id = "invert_vertical"
+label = "Invert vertical"
+description = "On: pushing the stick up tilts the view down."
+group = "Controls"
+type = "boolean"
+default = "false"
+
+[[plugin]]
+feature = "camera"
+id = "bfm.camera"

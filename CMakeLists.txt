@@ -33,6 +33,9 @@ psxrecomp_add_game_runtime(psx-runtime
     GEN_MARKER "generated/SLUS_007.26_dispatch.c"
     GEN_FULL_GLOB "generated/SLUS_007.26_full_*.c"
     CODEGEN_SETUP_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/codegen_setup.c"
+    # Title mod catalog: default-off packages staged as mods/bundled
+    # (psxrecomp docs/MOD_PACKAGES.md).
+    PRELOADED_MODS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/mods/preloaded"
 )
 
 # Stage runtime configs next to the exe for direct build/ launches. Only copy
@@ -48,3 +51,7 @@ foreach(_PSX_RUNTIME_CONFIG game.toml game_options.toml)
     endif()
 endforeach()
 
+# Right-stick camera plugin, selected by the default-off package
+# brave-fencer-musashi.enhancement.camera (mods/preloaded/packages).
+target_sources(psx-runtime PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/mods/bfm_camera_plugin.c")
