@@ -37,6 +37,10 @@ if [[ -d "${ROOT}/launcher_assets" ]] && \
   EXTRA_PROJECT+=(--project-dir launcher_assets)
 fi
 
+if [[ -d "${ROOT}/src" ]] && find "${ROOT}/src" -type f -print -quit | grep -q .; then
+  EXTRA_PROJECT+=(--project-dir src)
+fi
+
 cd "${ROOT}"
 exec bash "${PACKAGER}" \
   --root "${ROOT}" \
